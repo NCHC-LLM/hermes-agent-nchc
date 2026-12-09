@@ -5,7 +5,7 @@ Usage:
     python3 scripts/test_nchc_api.py
 
 Reads NCHC_API_KEY from the environment, falling back to .env in the repo
-root or ~/.hermes/.env. Hits /models (cheap) then sends one tiny chat
+root or $HERMES_HOME/.env (default: ~/.hermes/.env). Hits /models then sends one tiny chat
 completion to confirm the key actually works end to end.
 """
 
@@ -26,7 +26,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 def load_dotenv_value(key: str) -> str:
     if os.environ.get(key):
         return os.environ[key]
-    for candidate in (REPO_ROOT / ".env", Path.home() / ".hermes" / ".env"):
+    runtime_home = Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes"))).expanduser()
+    for candidate in (runtime_home / ".env", REPO_ROOT / ".env"):
         if not candidate.is_file():
             continue
         for line in candidate.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -64,11 +65,12 @@ def main() -> int:
     if not api_key:
         print("✗ 找不到 NCHC_API_KEY（環境變數或 .env 都沒有）。")
         return 1
-    print(f"NCHC_API_KEY  = {api_key[:6]}...{api_key[-4:]} (length {len(api_key)})")
+    print("NCHC_API_KEY is configured (value hidden).")
     print()
 
     print("== 1) GET /models ==")
     status, body = request("/models", api_key)
+    body = body.replace(api_key, "[REDACTED]")
     print(f"HTTP {status}")
     if status == 200:
         try:
@@ -92,6 +94,7 @@ def main() -> int:
             "max_tokens": 16,
         },
     )
+    body = body.replace(api_key, "[REDACTED]")
     print(f"HTTP {status}")
     print(body[:800])
     print()

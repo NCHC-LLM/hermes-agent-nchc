@@ -14,7 +14,7 @@
 # 3. Installs the appropriate dependency set for the platform
 # 4. Creates .env from template (if not exists)
 # 5. Symlinks the 'hermes' CLI command into a user-facing bin dir
-# 6. Runs the setup wizard (optional)
+# 6. Configures NCHC and asks for a personal API key privately
 # ============================================================================
 
 set -e
@@ -28,6 +28,41 @@ NC='\033[0m'
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
+
+# A lightweight NCHC install is the default. Optional integrations remain
+# available with --all; --non-interactive is useful on servers and in CI.
+NCHC_INSTALL_ALL=false
+NCHC_NON_INTERACTIVE=false
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --all) NCHC_INSTALL_ALL=true ;;
+        --non-interactive) NCHC_NON_INTERACTIVE=true ;;
+        -h|--help)
+            echo "Usage: bash setup-hermes.sh [--all] [--non-interactive]"
+            echo "Default: install the NCHC CLI and core Python dependencies."
+            echo "--all: also install the full optional integration bundle."
+            exit 0
+            ;;
+        *) echo "Unknown option: $1" >&2; exit 2 ;;
+    esac
+    shift
+done
+
+# A root-only sparse checkout cannot run Hermes. Fetch runtime folders while
+# retaining the shallow history and leaving out upstream tests/docs/UI sources.
+if [ "$(git config --get core.sparseCheckout 2>/dev/null || true)" = true ]; then
+    echo "Preparing runtime folders in this sparse checkout..."
+    git sparse-checkout add acp_adapter acp_registry agent cron gateway hermes_cli \
+        locales optional-mcps optional-skills plugins providers scripts skills tools tui_gateway
+fi
+for required in hermes_cli/main.py agent/__init__.py tools/__init__.py \
+    plugins/model-providers/nchc/plugin.yaml scripts/configure_nchc.py .env.example; do
+    if [ ! -f "$required" ]; then
+        echo "Missing runtime file: $required" >&2
+        echo "Download a complete source checkout or run install.sh again." >&2
+        exit 1
+    fi
+done
 
 # Prevent uv from discovering config files (uv.toml, pyproject.toml) from the
 # wrong user's home directory when running under sudo -u <user>.  See #21269.
@@ -168,12 +203,13 @@ fi
 
 echo -e "${CYAN}→${NC} Setting up virtual environment..."
 
-if [ -d "venv" ]; then
-    echo -e "${CYAN}→${NC} Removing old venv..."
-    rm -rf venv
-fi
-
-if is_termux; then
+if [ -x "venv/bin/python" ] && venv/bin/python -c 'import sys; raise SystemExit(0 if (3, 11) <= sys.version_info[:2] < (3, 14) else 1)' 2>/dev/null; then
+    echo -e "${GREEN}✓${NC} Reusing existing Python environment"
+elif [ -e "venv" ]; then
+    echo -e "${RED}✗${NC} Existing venv is unusable or has an unsupported Python version."
+    echo "    Move it aside and rerun setup; it has been preserved."
+    exit 1
+elif is_termux; then
     "$PYTHON_PATH" -m venv venv
     echo -e "${GREEN}✓${NC} venv created with stdlib venv"
 else
@@ -194,7 +230,9 @@ if is_termux; then
     export ANDROID_API_LEVEL="$(getprop ro.build.version.sdk 2>/dev/null || printf '%s' "${ANDROID_API_LEVEL:-}")"
     echo -e "${CYAN}→${NC} Termux detected — installing the tested Android bundle"
     "$SETUP_PYTHON" -m pip install --upgrade pip setuptools wheel
-    if [ -f "constraints-termux.txt" ]; then
+    if [ "$NCHC_INSTALL_ALL" = false ]; then
+        "$SETUP_PYTHON" -m pip install -e "." -c constraints-termux.txt
+    elif [ -f "constraints-termux.txt" ]; then
         "$SETUP_PYTHON" -m pip install -e ".[termux]" -c constraints-termux.txt || {
             echo -e "${YELLOW}⚠${NC} Termux bundle install failed, falling back to base install..."
             "$SETUP_PYTHON" -m pip install -e "." -c constraints-termux.txt
@@ -228,6 +266,10 @@ else
     done
     _SAFE_SPEC=".[$(IFS=,; echo "${_SAFE_EXTRAS[*]}")]"
     _try_install() {
+        if [ "$NCHC_INSTALL_ALL" = false ]; then
+            $UV_CMD pip install -e "."
+            return
+        fi
         $UV_CMD pip install -e ".[all]" \
             || $UV_CMD pip install -e "$_SAFE_SPEC" \
             || $UV_CMD pip install -e "."
@@ -251,7 +293,11 @@ else
         # at first use.
         # Also: stream stderr through directly so the user sees uv's
         # progress UI instead of staring at a frozen prompt.
-        if UV_PROJECT_ENVIRONMENT="$SCRIPT_DIR/venv" $UV_CMD sync --extra all --locked; then
+        _SYNC_ARGS=(--locked --no-dev --python "$SETUP_PYTHON")
+        if [ "$NCHC_INSTALL_ALL" = true ]; then
+            _SYNC_ARGS+=(--extra all)
+        fi
+        if UV_PROJECT_ENVIRONMENT="$SCRIPT_DIR/venv" $UV_CMD sync "${_SYNC_ARGS[@]}"; then
             echo -e "${GREEN}✓${NC} Dependencies installed (hash-verified via uv.lock)"
         else
             echo -e "${YELLOW}⚠${NC} Lockfile sync failed (see uv output above)."
@@ -277,8 +323,11 @@ if command -v rg &> /dev/null; then
     echo -e "${GREEN}✓${NC} ripgrep found"
 else
     echo -e "${YELLOW}⚠${NC} ripgrep not found (file search will use grep fallback)"
-    read -p "Install ripgrep for faster search? [Y/n] " -n 1 -r
-    echo
+    REPLY=n
+    if [ "$NCHC_NON_INTERACTIVE" = false ] && [ -t 0 ]; then
+        read -p "Install ripgrep for faster search? [Y/n] " -n 1 -r || true
+        echo
+    fi
     if [[ $REPLY =~ ^[Yy]$ ]] || [[ -z $REPLY ]]; then
         INSTALLED=false
 
@@ -323,85 +372,15 @@ else
 fi
 
 # ============================================================================
-# Environment file
-# ============================================================================
-
-if [ ! -f ".env" ]; then
-    if [ -f ".env.example" ]; then
-        cp .env.example .env
-        # .env holds API keys — restrict to owner-only access (matches
-        # scripts/install.sh which already chmods 600 after creation).
-        chmod 600 .env 2>/dev/null || true
-        echo -e "${GREEN}✓${NC} Created .env from template"
-    fi
-else
-    # Tighten an existing .env's perms in case it was created elsewhere
-    # under a permissive umask.
-    chmod 600 .env 2>/dev/null || true
-    echo -e "${GREEN}✓${NC} .env exists"
-fi
-
-# ============================================================================
-# Hermes config — default to NCHC so a fresh install works with zero manual
-# YAML editing (just set NCHC_API_KEY). Never touches an existing config.yaml.
+# NCHC configuration and private API key prompt
 # ============================================================================
 
 HERMES_CONFIG_DIR="${HERMES_HOME:-$HOME/.hermes}"
-HERMES_CONFIG_FILE="$HERMES_CONFIG_DIR/config.yaml"
-
-if [ ! -f "$HERMES_CONFIG_FILE" ]; then
-    mkdir -p "$HERMES_CONFIG_DIR"
-    cat > "$HERMES_CONFIG_FILE" <<'YAML'
-model:
-  default: Devstral-2-123B-Instruct-2512
-  provider: nchc
-
-providers:
-  nchc:
-    base_url: https://portal.genai.nchc.org.tw/api/v1
-    key_env: NCHC_API_KEY
-YAML
-    echo -e "${GREEN}✓${NC} Created $HERMES_CONFIG_FILE (NCHC set as default provider)"
-else
-    echo -e "${GREEN}✓${NC} $HERMES_CONFIG_FILE already exists — leaving your provider settings as-is"
+_CONFIG_ARGS=(--repo "$SCRIPT_DIR" --home "$HERMES_CONFIG_DIR")
+if [ "$NCHC_NON_INTERACTIVE" = true ]; then
+    _CONFIG_ARGS+=(--non-interactive)
 fi
-
-# Whether NCHC is the active provider right now — true whether we just wrote
-# it above or it was already there from a previous run. Used below to decide
-# whether it's safe to offer the generic setup wizard (it isn't: the wizard
-# can't tell NCHC is already configured and defaults to Nous Portal OAuth).
-NCHC_IS_ACTIVE_PROVIDER=false
-if [ -f "$HERMES_CONFIG_FILE" ] && grep -qE '^[[:space:]]*provider:[[:space:]]*"?nchc"?[[:space:]]*$' "$HERMES_CONFIG_FILE" 2>/dev/null; then
-    NCHC_IS_ACTIVE_PROVIDER=true
-fi
-
-# ============================================================================
-# Sync NCHC_API_KEY into the .env Hermes actually reads.
-#
-# Hermes reads API keys from $HERMES_HOME/.env (get_env_path() in
-# hermes_cli/config.py), NOT this repo's own .env — the repo-root .env
-# created above is a convenience copy only. Without this step, a user who
-# follows the README (fill in NCHC_API_KEY in the repo-root .env) gets a
-# silent 401 from NCHC because Hermes never sees the key.
-# ============================================================================
-
-if [ -f ".env" ]; then
-    NCHC_KEY_VALUE=$(grep '^NCHC_API_KEY=' .env 2>/dev/null | head -1 | cut -d= -f2-)
-    if [ -n "$NCHC_KEY_VALUE" ] && [ "$NCHC_KEY_VALUE" != "your-nchc-api-key-here" ]; then
-        HERMES_ENV_FILE="$HERMES_CONFIG_DIR/.env"
-        mkdir -p "$HERMES_CONFIG_DIR"
-        touch "$HERMES_ENV_FILE"
-        if grep -q '^NCHC_API_KEY=' "$HERMES_ENV_FILE" 2>/dev/null; then
-            sed -i.bak "s|^NCHC_API_KEY=.*|NCHC_API_KEY=$NCHC_KEY_VALUE|" "$HERMES_ENV_FILE" 2>/dev/null \
-                && rm -f "$HERMES_ENV_FILE.bak"
-        else
-            echo "NCHC_API_KEY=$NCHC_KEY_VALUE" >> "$HERMES_ENV_FILE"
-        fi
-        chmod 600 "$HERMES_ENV_FILE" 2>/dev/null || true
-        echo -e "${GREEN}✓${NC} Synced NCHC_API_KEY into $HERMES_ENV_FILE (the .env Hermes actually reads)"
-    fi
-fi
-
+"$SETUP_PYTHON" scripts/configure_nchc.py "${_CONFIG_ARGS[@]}"
 # ============================================================================
 # PATH setup — symlink hermes into a user-facing bin dir
 # ============================================================================
@@ -483,83 +462,14 @@ echo ""
 echo -e "${GREEN}✓ Setup complete!${NC}"
 echo ""
 
-if [ "$NCHC_IS_ACTIVE_PROVIDER" = true ]; then
-    echo "NCHC GenAI Portal is already configured as your model provider."
-    echo ""
-    echo "Next steps:"
-    echo ""
-    if is_termux; then
-        echo "  1. Make sure NCHC_API_KEY is set in .env (see README)."
-        echo "  2. Start chatting:"
-        echo "     hermes"
-        echo ""
-    else
-        echo "  1. Reload your shell:"
-        echo "     source $SHELL_CONFIG"
-        echo ""
-        echo "  2. Make sure NCHC_API_KEY is set in .env (see README)."
-        echo "  3. Start chatting:"
-        echo "     hermes"
-        echo ""
-    fi
-    echo "Other commands:"
-    echo "  hermes model          # Switch between NCHC models"
-    echo "  hermes status         # Check configuration"
-    if is_termux; then
-        echo "  hermes gateway       # Run gateway in foreground"
-    else
-        echo "  hermes gateway install # Install gateway service (messaging + cron)"
-    fi
-    echo "  hermes cron list     # View scheduled jobs"
-    echo "  hermes doctor        # Diagnose issues"
-    echo ""
-    echo -e "${YELLOW}⚠${NC} Do NOT run the bare 'hermes setup' wizard — its first-run default"
-    echo "   is 'Quick Setup (Nous Portal)', which will silently replace your NCHC"
-    echo "   provider with a Nous Portal OAuth login. To reconfigure specific"
-    echo "   things instead, use 'hermes model', 'hermes setup gateway', or"
-    echo "   'hermes setup tools'."
-    echo ""
-else
-    echo "Next steps:"
-    echo ""
-    if is_termux; then
-        echo "  1. Run the setup wizard to configure API keys:"
-        echo "     hermes setup"
-        echo ""
-        echo "  2. Start chatting:"
-        echo "     hermes"
-        echo ""
-    else
-        echo "  1. Reload your shell:"
-        echo "     source $SHELL_CONFIG"
-        echo ""
-        echo "  2. Run the setup wizard to configure API keys:"
-        echo "     hermes setup"
-        echo ""
-        echo "  3. Start chatting:"
-        echo "     hermes"
-        echo ""
-    fi
-    echo "Other commands:"
-    echo "  hermes status        # Check configuration"
-    if is_termux; then
-        echo "  hermes gateway       # Run gateway in foreground"
-    else
-        echo "  hermes gateway install # Install gateway service (messaging + cron)"
-    fi
-    echo "  hermes cron list     # View scheduled jobs"
-    echo "  hermes doctor        # Diagnose issues"
-    echo ""
-
-    # Ask if they want to run setup wizard now — only offered when we did NOT
-    # just seed an NCHC config, since running the wizard on a fresh NCHC setup
-    # would clobber it with the "Quick Setup (Nous Portal)" default (see #57315-style
-    # first-run behavior in hermes_cli/setup.py).
-    read -p "Would you like to run the setup wizard now? [Y/n] " -n 1 -r
-    echo
-    if [[ $REPLY =~ ^[Yy]$ ]] || [[ -z $REPLY ]]; then
-        echo ""
-        # Run directly with venv Python (no activation needed)
-        "$SCRIPT_DIR/venv/bin/python" -m hermes_cli.main setup
-    fi
-fi
+echo "Open a new terminal, then run: hermes"
+echo ""
+echo "Your credentials file: $HERMES_CONFIG_DIR/.env"
+echo "If you skipped your key, add NCHC_API_KEY there before chatting."
+echo ""
+echo "Other commands:"
+echo "  hermes model          # Choose a model or change provider"
+echo "  hermes status         # Show active configuration"
+echo "  hermes doctor         # Diagnose installation issues"
+echo "  hermes setup gateway  # Configure a messaging integration"
+echo ""
